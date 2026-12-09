@@ -1,10 +1,10 @@
 # TaskChampion Iterative Tasks
 
-Iterative tasks are tasks that repeat on a schedule. Completing one closes it and creates the next instance in the series.
+Iterative tasks are tasks that repeat on a schedule. Completing one, or letting it lapse, closes it and creates the next instance in the series.
 
 ## Iteration Handling in TaskChampion
 
-All task iteration is handled in TaskChampion. Front ends only need to accept the `Iterative` task status and call the provided `Task::set_status()/done()` functions instead of directly manipulating raw `TaskData`. Front ends such as TaskWarrior that do not support iteration see these tasks as an unrecognized status and generally ignore them.
+All task iteration is handled in TaskChampion. Front ends only need to accept the `Iterative` task status and use the provided `Task` functions instead of directly manipulating raw `TaskData`: `Task::set_status()` or `Task::done()` to complete a task, and `Task::lapse()` for a task past its `until`. Front ends built without the `iterative-tasks` feature see these tasks as an unrecognized status (see [Legacy Applications](#legacy-applications)).
 
 ## Iteration Types
 
@@ -16,7 +16,7 @@ When a `fixed` interval task is completed, the next due date is set to the next 
 
 ### Fixed+
 
-When a `fixed+` interval task is completed, the next due date is set to the next interval from when it was originally due _on or after right now_. For example, if I have to take out the garbage bins every week but miss two because I'm on vacation, I shouldn't take them out multiple days in a row to make up for it.
+When a `fixed+` interval task is completed, the next due date is set to the next interval from when it was originally due that is _after right now_. For example, if I have to take out the garbage bins every week but miss two because I'm on vacation, I shouldn't take them out multiple days in a row to make up for it.
 
 ### Chained
 
@@ -33,13 +33,13 @@ Four optional date properties interact with iterative tasks.
 - `due` - The hard date that a task must be completed by. e.g. rent is due on the 15th.
 - `scheduled` - The date after which a task can be done. e.g. Christmas decorations can't be put up until after Thanksgiving
 - `wait` - Hides a task until after the `wait` so as to not clutter up the task list.
-- `until` - When the task should be closed because its deadline was missed by too much. Closing a task that is past its `until` is the responsibility of the front end, not TaskChampion. To end a whole series on a date, use the rule's `UNTIL` option instead.
+- `until` - When the task should be closed because its deadline was missed by too much. Noticing that a task is past its `until` is the responsibility of the front end, not TaskChampion. The front end then calls `Task::lapse`, which for an iterative task deletes the missed occurrence and creates the next one (see [Lapse](#lapse)). `until` applies to one occurrence, not the series. To end a whole series on a date, use the rule's `UNTIL` option instead.
 
 Front ends generally assume, but do not strictly enforce, that `due` >= `scheduled` >= `wait`, i.e. a task should be `due` after it is `scheduled`, and shouldn't be either of those while `wait`ing.
 
-When an iterative task is closed, the `due`, `scheduled`, `wait` and `until` are all advanced by the same amount of time if they exist. The advancement period is calculated for the highest priority date (the "anchor"), and then the others are moved forward by the same time delta. This preserves the spacing between them.
+When an iterative task is closed, the `due`, `scheduled`, `wait` and `until` are all advanced by the same amount of time if they exist. The advancement period is calculated for the highest priority date (the "anchor"), and then the others are moved forward by the same time delta. This preserves the spacing between them. The one exception is an `until` that would fall before the successor's own anchor, which is moved up to that anchor. This keeps a fixed+ or chained successor, whose anchor is after the time of the close, from starting out already past its `until`. A fixed successor whose anchor is still in the past can be past its `until` when it is created, and lapses in turn.
 
-Additionally, each iterative task records its position in the series in an `iter_count` property. This is used to end iterative tasks that have a specific number of iterations requested. 
+Additionally, each iterative task records its position in the series in an `iter_count` property. This is used to end iterative tasks that have a specific number of iterations requested.
 
 ## RRULE Based Iteration Definition
 
@@ -47,7 +47,7 @@ There are a lot of ways to define iteration periods, which can be extremely comp
 
 RFC 5545 Section 3.8.5.3 defines RRules for exactly this. RRules are capable of representing many, though of course not all, iteration periods and there is a well tested RRule library for Rust.
 
-Combining RRules with the iteration types takes a bit of thought. The rule is derived in an unbaked, anchor-independent form (no `DTSTART`), so it carries no anchor of its own. The anchor is the task's highest-priority date (`due` > `scheduled` > `wait`). On completion the rule is re-anchored to compute the next occurrence for that date: fixed anchors off the current anchor date, fixed+ also anchors off the anchor date but advances to the next occurrence on or after now, and chained anchors off the completion time ("now"). The remaining dates then shift by the same delta, as described above.
+Combining RRules with the iteration types takes a bit of thought. The rule is derived in an unbaked, anchor-independent form (no `DTSTART`), so it carries no anchor of its own. The anchor is the task's highest-priority date (`due` > `scheduled` > `wait`). On completion the rule is re-anchored to compute the next occurrence for that date: fixed anchors off the current anchor date, fixed+ also anchors off the anchor date but advances to the first occurrence strictly after both now and the anchor date, and chained anchors off the completion time ("now"). The remaining dates then shift by the same delta, as described above.
 
 Counting up in the `iter_count` property, rather than decrementing the `COUNT` of the rrule, keeps `iter` as it was originally written. Since the rule is not stored, the only place left to decrement is `iter` itself, and of the four accepted forms only a raw RRULE could carry a decremented count. A shorthand, an ISO-8601 duration and a natural-language phrase have nowhere to put one, so decrementing would mean replacing the user's own text with a generated RRULE on the first completion. Counting up also records position rather than remainder, so an instance knows it is the third of five.
 
@@ -66,7 +66,7 @@ The rrule generator tries to parse the `iter` value as raw RRULE first, then the
 
 ## Iterative Task Flow
 
-At any moment a series has one live Iterative task, handled like any other task. Each time it is completed it is replaced by a successor with a new deterministically derived UUID, so the live UUID advances over the life of the series. The completed instances remain as records. Iterative tasks need special handling in only two places.
+At any moment a series has one live Iterative task, handled like any other task. Each time it is completed or lapses it is replaced by a successor with a new deterministically derived UUID, so the live UUID advances over the life of the series. The closed instances remain as records, though lapsed ones are Deleted and so are eventually removed by `Replica::expire_tasks` like any other deleted task. Iterative tasks need special handling in only three places.
 
 ### Creation / Status Change
 
@@ -78,7 +78,7 @@ At this point, an iterative task acts the same as any other task.
 
 ### Done
 
-The second time that an Iterative task has special handling is when it has its status set to “Completed” using Task::set_status or Task::done.
+The second place is when it has its status set to “Completed” using Task::set_status or Task::done.
 
 The iterative task closes itself and spawns its successor, a new Iterative task for the next occurrence. The successor's UUID is derived deterministically as a UUIDv5 from the completed task's UUID (`v5(ITERATIVE_NAMESPACE, completed_uuid)`), so two replicas completing the same task before syncing derive the same successor UUID and converge rather than producing duplicates.
 
@@ -100,10 +100,10 @@ The property changes, where `self` is the task being completed and `successor` i
 
 Because the task the dependents point at is the one that becomes Completed, dependent tasks are unblocked automatically with no dep rewriting. This means completion only ever changes the task itself and the successor it creates.
 
-The successor's `due`, `scheduled`, `wait` and `until` dates are computed from the rule derived from `iter` and re-anchored based on the iteration type and the highest-priority date. Once its next value is computed, the remainder shift by the same amount of time so their spacing is preserved:
+The successor's `due`, `scheduled`, `wait` and `until` dates are computed from the rule derived from `iter` and re-anchored based on the iteration type and the highest-priority date. Once its next value is computed, the remainder shift by the same amount of time so their spacing is preserved, apart from the `until` exception described in [Dates and Counts](#dates-and-counts):
 
 - fixed anchors off the current anchor date
-- fixed+ anchors off the anchor date but advancing to the next occurrence on or after now
+- fixed+ anchors off the anchor date but advances to the first occurrence strictly after both now and the anchor date
 - chained anchors off the completion time.
 
 The successor's `iter_count` is one greater than the completed instance's. If the rule carries a `COUNT`, the series ends once an instance's `iter_count` reaches the `COUNT`. The rule is copied unchanged.
@@ -112,20 +112,38 @@ Note: because completing a task makes its own status `Completed`, the handle use
 
 Because there is only ever one live task in a series, it is not possible to end up with multiple pending tasks that are all copies of each other. Since the successor UUIDs are deterministic, two replicas completing the same task before syncing converge to a single completed task and a single successor task.
 
+### Lapse
+
+The third place is `Task::lapse`, which a front end calls when a task has passed its `until` date. The occurrence is recorded as missed and the series continues. It is closed exactly as on completion, except that its status becomes `Deleted` instead of `Completed`. The successor is the same one that completion would create, and dependents are unblocked in the same way.
+
+`lapse` returns the successor's UUID, or none when no live successor exists: the series has ended, or the task did not iterate.
+
+A few details matter more for a lapse than for a completion:
+
+- For fixed, the successor is the next occurrence after the lapsed one, even if that is still in the past. A front end catching up after a long gap calls `lapse` once per missed occurrence, committing the operations and loading the returned successor each time. Each step creates a task, takes a working-set slot until the working set is next rebuilt, and rebuilds the dependency map on commit, so a long backlog has a real cost and a front end may want to cap how many steps it takes at once.
+- For chained, the next occurrence is counted from the time of the lapse, not from `until`.
+- The lapsed task's `end` is the time of the lapse, not its `until`.
+
+`lapse` on a pending task deletes it, and so does `lapse` on an iterative task whose `iter` is missing or blank. Any other broken iterative task (see below) returns an error and is left unchanged, as on completion. Any other status is an error.
+
 ### Ending a Series
 
-A series ends on its own when the iteration rule runs out: either an instance's `iter_count` reaches the rule's `COUNT`, or the rule's `UNTIL` has passed. In both cases the last instance completes normally and no successor is created.
+A series ends on its own when the iteration rule runs out: either an instance's `iter_count` reaches the rule's `COUNT`, or the rule's `UNTIL` has passed. In both cases the last instance is closed, by completion or by a lapse, and no successor is created.
 
 There are two ways to end a series early:
 
 - Delete the current instance. Deletion does not create a successor, so the series stops there.
 - Clear `iter`, which makes the task an ordinary one that can then be completed or deleted like any other.
 
+Either can be undone by a replica that has not yet synced the change, see [Closing on a Stale Replica](#closing-on-a-stale-replica).
+
 ### Interpreting Incomplete Iterative Tasks
 
 As with any task, an `iterative` task must be have a reasonable interpretation even when it does not fully meet the requirements for an iterative task, for example if `iter` is manually cleared without changing the status. A task with status `iterative` that is missing `iter`, `iter_type`, or all of `due`, `scheduled` and `wait`, or whose `iter` or `iter_type` cannot be parsed is interpreted as a pending task that does not iterate. It stays in the working set and carries the `PENDING` synthetic tag like any other live iterative task.
 
-Attempting to complete a broken iterative task returns an error describing what is missing and leaves the task unchanged, so the front end can prompt the user to repair it or deal with it some other way.
+If `iter` is missing or blank there is no schedule to repair, so completing or lapsing the task closes it as it would a pending task, with no successor.
+
+Attempting to complete or lapse any other broken iterative task returns an error describing what is missing and leaves the task unchanged, so the front end can prompt the user to repair it or deal with it some other way. Some of these errors depend on the replica, for example a rule whose date-only `UNTIL` cannot be read in a UTC-only environment such as WebAssembly, so a task may be broken on one replica and valid on another.
 
 ## Issues and Limitations
 
@@ -144,3 +162,15 @@ If two replicas in different timezones complete the same occurrence before synci
 The successor's `due`, `scheduled`, and `wait` are separate operations, so they are not resolved as a group: each field is resolved independently, in a last-writer-wins system by that operation's own timestamp. In principle this means a successor could take `due` from one replica and `scheduled` from another. In practice, this could only happen if the task was simultaneously completed in different timezones in a way that interleaved the completion times.
 
 Either way the result converges to a single valid successor that self-corrects on the next completion, not duplicate tasks or corruption.
+
+### Closing on a Stale Replica
+
+A replica that has not synced for a while closes an occurrence as it last saw it. Its changes carry the time of the close, so when it does sync they are newer than anything the other replicas did in the meantime, and win wherever they conflict:
+
+- The occurrence takes the later close's status and `end`. A stale lapse turns an on-time completion into a deletion, so the completed record is lost once deleted tasks are expired.
+- Catching up a `fixed` series does this to every occurrence it lapses. Any of them that were completed on another replica in the meantime end up Deleted.
+- The successor is built from the stale copy of the occurrence. Edits made to the occurrence elsewhere, such as a new `until`, description or tag, are missing from the successor.
+- If the successor already exists, any value the stale replica computes differently replaces the current one, including later edits. This always applies to `entry`, and to dates anchored at the time of the close. Where the stale replica writes the same value the successor was created with, sync sees no conflict and later changes are kept.
+- A series that was ended on another replica, by deleting its task or clearing `iter`, starts again from the stale replica's successor.
+
+This can happen with completion, but is more likely with `lapse`, since a front end may call it automatically, for example when listing tasks. A front end that lapses tasks automatically should do so only after a successful sync where it can. TaskChampion does not detect a stale close.

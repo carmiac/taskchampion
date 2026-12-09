@@ -22,7 +22,8 @@ pub enum Error {
     /// A usage error
     #[error("Usage Error: {0}")]
     Usage(String),
-    /// An iterative task related error
+    /// An iterative task cannot be scheduled, for example because its `iter` cannot be
+    /// parsed. The task is left unchanged, and can be closed once it is repaired.
     #[cfg(feature = "iterative-tasks")]
     #[error("Iteration Error: {0}")]
     Iterative(String),

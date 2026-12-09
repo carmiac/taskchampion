@@ -1,7 +1,7 @@
 use crate::errors::{Error, Result};
 use chrono::DateTime;
 pub(crate) use rrule::RRule;
-use rrule::{Frequency, NWeekday, RRuleSet, Tz, Unvalidated, Weekday};
+use rrule::{Frequency, NWeekday, RRuleError, RRuleSet, Tz, Unvalidated, Weekday};
 use std::str::FromStr;
 use strum_macros::{Display, EnumString};
 
@@ -35,7 +35,9 @@ pub(super) fn selects_within_period(rule: &RRule<Unvalidated>) -> bool {
 }
 
 /// A copy of `rule` with any `COUNT` removed.
-pub(super) fn without_count(rule: &RRule<Unvalidated>) -> Result<RRule<Unvalidated>> {
+pub(super) fn without_count(
+    rule: &RRule<Unvalidated>,
+) -> std::result::Result<RRule<Unvalidated>, RRuleError> {
     if rule.get_count().is_none() {
         return Ok(rule.clone());
     }
@@ -45,11 +47,7 @@ pub(super) fn without_count(rule: &RRule<Unvalidated>) -> Result<RRule<Unvalidat
         .filter(|part| !part.starts_with("COUNT="))
         .collect::<Vec<_>>()
         .join(";");
-    RRule::<Unvalidated>::from_str(&stripped).map_err(|e| {
-        Error::Usage(format!(
-            "Could not rebuild rule {stripped:?} without its COUNT: {e}"
-        ))
-    })
+    RRule::<Unvalidated>::from_str(&stripped)
 }
 
 /// Parse an `iter` value and check that it can make a usable schedule

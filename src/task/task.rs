@@ -26,6 +26,24 @@ use uuid::Uuid;
 #[cfg(feature = "iterative-tasks")]
 const ITERATIVE_NAMESPACE: Uuid = Uuid::from_u128(0x6ab813ab_3ff5_56f4_820e_31ada24844af);
 
+/// The status an iterative occurrence is closed with.
+#[cfg(feature = "iterative-tasks")]
+enum Closing {
+    Completed,
+    Deleted,
+}
+
+/// The next occurrence of an iterative series, as computed from the current one.
+#[cfg(feature = "iterative-tasks")]
+struct Successor {
+    /// The successor's anchor date, in UTC.
+    next_anchor: Timestamp,
+    /// The current occurrence's anchor date, in the scheduling timezone.
+    anchor_old: DateTime<rrule::Tz>,
+    /// The current occurrence's 1-based position in the series.
+    position: u32,
+}
+
 /// A task, with a high-level interface.
 ///
 /// Building on [`crate::TaskData`], this type implements the task model, with ergonomic APIs to
@@ -332,6 +350,9 @@ impl Task {
     /// Set the task's status.
     ///
     /// This also updates the task's "end" property appropriately.
+    ///
+    /// Completing an iterative task also creates its successor. An iterative task with
+    /// no `iter`, or a blank one, does not iterate and is completed like a pending task.
     pub fn set_status(&mut self, status: Status, ops: &mut Operations) -> Result<()> {
         match status {
             Status::Pending | Status::Recurring => {
@@ -341,8 +362,11 @@ impl Task {
                 }
             }
             #[cfg(feature = "iterative-tasks")]
-            Status::Completed if self.get_status() == Status::Iterative => {
-                return self.set_iterative_completed(ops);
+            Status::Completed if self.get_status() == Status::Iterative && self.has_iter() => {
+                let successor = self.plan_successor()?;
+                return self
+                    .close_iteration(Closing::Completed, successor, ops)
+                    .map(|_| ());
             }
             Status::Completed | Status::Deleted => {
                 // set "end" when a task is deleted or completed
@@ -361,6 +385,69 @@ impl Task {
             Some(String::from(status.to_taskmap())),
             ops,
         )
+    }
+
+    /// Close this task as missed, for a front end that has found it past its `until`.
+    ///
+    /// This does not read `until`. Deciding when a task has lapsed is up to the
+    /// front end. The result depends on the task's status:
+    ///
+    /// - Iterative: the occurrence is closed as Deleted, with `end` set to now and
+    ///   `iter` and `iter_type` removed, and its successor is created exactly as
+    ///   completing it would create it. Returns the successor's UUID, or `None` when
+    ///   the rule's `COUNT` or `UNTIL` is exhausted.
+    /// - Iterative with no `iter`, or a blank one: the task does not iterate, and is
+    ///   deleted as if it were pending. Returns `None`.
+    /// - Iterative but otherwise unschedulable, for example a missing `iter_type`,
+    ///   an unparseable `iter` or no date to anchor on: returns `Error::Iterative`
+    ///   and leaves the task unchanged, as completing it would.
+    /// - Pending: the task is deleted, with `end` set to now if it is not already set.
+    ///   Returns `None`.
+    /// - Any other status: returns [`Error::Usage`] and leaves the task unchanged.
+    ///   Without the `iterative-tasks` feature this includes iterative tasks, which
+    ///   then have an unknown status.
+    ///
+    /// `None` therefore means no live successor exists, either because the task
+    /// does not iterate or because its series has ended.
+    ///
+    /// Afterwards this `Task` is the closed occurrence. The successor can be loaded by
+    /// its UUID once `ops` has been committed.
+    ///
+    /// Each call advances an iterative series by one occurrence. For `fixed` the
+    /// successor can still be in the past, so catching up a backlog takes one
+    /// call per missed occurrence.
+    ///
+    /// Deleted tasks are eventually removed by [`crate::Replica::expire_tasks`],
+    /// so a lapsed occurrence is not kept forever the way a completed one is.
+    pub fn lapse(&mut self, ops: &mut Operations) -> Result<Option<Uuid>> {
+        match self.get_status() {
+            #[cfg(feature = "iterative-tasks")]
+            Status::Iterative if self.has_iter() => {
+                let successor = self.plan_successor()?;
+                self.close_iteration(Closing::Deleted, successor, ops)
+            }
+            #[cfg(feature = "iterative-tasks")]
+            Status::Iterative => {
+                self.set_status(Status::Deleted, ops)?;
+                Ok(None)
+            }
+            Status::Pending => {
+                self.set_status(Status::Deleted, ops)?;
+                Ok(None)
+            }
+            status => Err(Error::Usage(format!(
+                "Task {}: cannot lapse a task with status {:?}.",
+                self.get_uuid(),
+                status.to_taskmap()
+            ))),
+        }
+    }
+
+    /// Whether this task has a non-blank `iter`. An iterative task without one does not
+    /// iterate, and is closed like a pending task.
+    #[cfg(feature = "iterative-tasks")]
+    fn has_iter(&self) -> bool {
+        self.data.get("iter").is_some_and(|s| !s.trim().is_empty())
     }
 
     /// The task's highest-priority date
@@ -416,16 +503,20 @@ impl Task {
         }
     }
 
+    /// Work out the successor of this iterative occurrence without changing anything.
+    ///
+    /// Returns `None` when the series has ended, and an error when the task cannot be
+    /// scheduled.
     #[cfg(feature = "iterative-tasks")]
-    fn set_iterative_completed(&mut self, ops: &mut Operations) -> Result<()> {
-        let now = utc_timestamp(utc_now().timestamp());
+    fn plan_successor(&self) -> Result<Option<Successor>> {
         let uuid = self.get_uuid();
 
-        // Compute the next occurrence's date from the current schedule before
-        // changing anything.
         let iter_type = match self.data.get("iter_type") {
-            Some(t) => IterType::from_str(t)
-                .map_err(|e| Error::Iterative(format!("Couldn't parse iter type {}", e)))?,
+            Some(t) => IterType::from_str(t).map_err(|e| {
+                Error::Iterative(format!(
+                    "Task {uuid}: iter_type {t:?} is not fixed, fixed+ or chained ({e})."
+                ))
+            })?,
             None => {
                 return Err(Error::Iterative(format!(
                     "Task {uuid}: has no iter_type. Set it to fixed, fixed+ or chained with `task edit`."
@@ -437,10 +528,14 @@ impl Task {
         })?;
         let unvalidated = iter::str2rrule(iter_str).map_err(|e| {
             Error::Iterative(format!(
-                "Task {uuid}: iter {iter_str:?} could not be parsed ({e}).."
+                "Task {uuid}: iter {iter_str:?} could not be parsed ({e})."
             ))
         })?;
-        let schedule = iter::without_count(&unvalidated)?;
+        let schedule = iter::without_count(&unvalidated).map_err(|e| {
+            Error::Iterative(format!(
+                "Task {uuid}: could not rebuild iter {iter_str:?} without its COUNT ({e})."
+            ))
+        })?;
         // A rule whose UNTIL has passed is an exhausted series rather than an
         // error, so it yields no set instead of failing.
         let anchored_set = |anchor: DateTime<rrule::Tz>| -> Result<Option<RRuleSet>> {
@@ -477,14 +572,14 @@ impl Task {
                 anchored_set(anchor_old)?.and_then(|set| first_after(set, anchor_old))
             }
             IterType::FixedPlus => {
-                // Strictly after both now and the completed occurrence, so it
-                // skips missed occurrences but still advances when completed early.
+                // Strictly after both now and the closed occurrence, so it skips
+                // missed occurrences but still advances when closed early.
                 let cutoff = std::cmp::max(now_local, anchor_old);
                 anchored_set(anchor_old)?.and_then(|set| first_after(set, cutoff))
             }
             IterType::Chained => {
-                // Chained schedules the next occurrence after the completion
-                // time. Anchoring at "now" makes now itself the first
+                // Chained schedules the next occurrence after the time it is
+                // closed. Anchoring at "now" makes now itself the first
                 // occurrence, so it has to be skipped.
                 let freq = unvalidated.get_freq();
                 let period = |dt: &DateTime<rrule::Tz>| -> Option<(i32, u32)> {
@@ -517,7 +612,7 @@ impl Task {
             }
         };
 
-        // Spawn the next instance only if the schedule yields a future occurrence
+        // There is a next instance only if the schedule yields another occurrence
         // and the series has not reached its rrule COUNT length.
         let cap = unvalidated.get_count();
         let pos = match self.data.get("iter_count") {
@@ -528,38 +623,62 @@ impl Task {
             })?,
             None => 1,
         };
-        if cap.is_none_or(|c| pos.saturating_add(1) <= c) {
-            if let Some(next_anchor) = next_anchor {
-                self.spawn_successor(next_anchor, anchor_old, pos, now, ops)?;
-            }
+        if cap.is_some_and(|c| pos.saturating_add(1) > c) {
+            return Ok(None);
         }
-        // Finally, complete the task.
+        Ok(next_anchor.map(|next_anchor| Successor {
+            next_anchor,
+            anchor_old,
+            position: pos,
+        }))
+    }
+
+    /// Close the current occurrence of an iterative task and spawn `successor`, if
+    /// any. Returns the successor's UUID.
+    #[cfg(feature = "iterative-tasks")]
+    fn close_iteration(
+        &mut self,
+        closing: Closing,
+        successor: Option<Successor>,
+        ops: &mut Operations,
+    ) -> Result<Option<Uuid>> {
+        let now = utc_timestamp(utc_now().timestamp());
+        let successor_uuid = match successor {
+            Some(s) => Some(self.spawn_successor(s, now, ops)?),
+            None => None,
+        };
+        let status = match closing {
+            Closing::Completed => Status::Completed,
+            Closing::Deleted => Status::Deleted,
+        };
         self.set_value(
             Prop::Status.as_ref(),
-            Some(String::from(Status::Completed.to_taskmap())),
+            Some(String::from(status.to_taskmap())),
             ops,
         )?;
         self.set_timestamp(Prop::End.as_ref(), Some(now), ops)?;
         self.set_value("iter", None, ops)?;
         self.set_value("iter_type", None, ops)?;
-        Ok(())
+        Ok(successor_uuid)
     }
 
-    /// Build the successor for a completed iterative occurrence.
+    /// Build the successor for a closed iterative occurrence.
     ///
     /// The successor is a copy of `self` under a deterministic UUID, its schedule
     /// re-anchored to `next_anchor` and its dates advanced by the same wall-clock
-    /// delta. `iter_count` is the completed instance's count, the successor's
-    /// `iter_count` is `iter_count + 1`.
+    /// delta. The successor's `iter_count` is `position + 1`. Returns the
+    /// successor's UUID.
     #[cfg(feature = "iterative-tasks")]
     fn spawn_successor(
         &self,
-        next_anchor: Timestamp,
-        anchor_old: DateTime<rrule::Tz>,
-        iter_count: u32,
+        Successor {
+            next_anchor,
+            anchor_old,
+            position,
+        }: Successor,
         now: Timestamp,
         ops: &mut Operations,
-    ) -> Result<()> {
+    ) -> Result<Uuid> {
         let self_uuid = self.get_uuid();
         let successor_uuid = Uuid::new_v5(&ITERATIVE_NAMESPACE, self_uuid.as_bytes());
         let mut successor = Task::new(
@@ -596,7 +715,7 @@ impl Task {
 
         successor.set_value(
             "iter_count",
-            Some(iter_count.saturating_add(1).to_string()),
+            Some(position.saturating_add(1).to_string()),
             ops,
         )?;
 
@@ -625,11 +744,15 @@ impl Task {
             successor.set_wait(Some(shift(wait)), ops)?;
         }
         if let Some(until) = self.get_timestamp("until") {
-            successor.set_timestamp("until", Some(shift(until)), ops)?;
+            // Keep `until` no earlier than the successor's own anchor date, so a
+            // fixed+ or chained successor, whose anchor is after now, does not start
+            // out lapsed.
+            let until = std::cmp::max(shift(until), shift(anchor_old.to_utc()));
+            successor.set_timestamp("until", Some(until), ops)?;
         }
 
         successor.set_entry(Some(now), ops)?;
-        Ok(())
+        Ok(successor_uuid)
     }
 
     pub fn set_description(&mut self, description: String, ops: &mut Operations) -> Result<()> {
@@ -1517,21 +1640,6 @@ mod test {
 
     #[cfg(feature = "iterative-tasks")]
     #[tokio::test]
-    async fn test_complete_iterative_no_rrule_error() {
-        let mut replica = Replica::new(InMemoryStorage::new());
-        let mut ops = Operations::new();
-        let uuid = Uuid::new_v4();
-        let mut task = replica.create_task(uuid, &mut ops).await.unwrap();
-        // Manually set status=iterative without going through set_status(Iterative),
-        // so no "rrule" property is stored.
-        task.data
-            .update("status", Some("iterative".into()), &mut ops);
-        let result = task.set_status(Status::Completed, &mut ops);
-        assert!(matches!(result, Err(Error::Iterative(_))));
-    }
-
-    #[cfg(feature = "iterative-tasks")]
-    #[tokio::test]
     async fn test_blank_iter_rejected() {
         // A blank `iter` has no schedule, so setting Iterative status is an error.
         let mut replica = Replica::new(InMemoryStorage::new());
@@ -1631,6 +1739,38 @@ mod test {
             },
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn test_lapse_pending_deletes() {
+        let mut replica = Replica::new(InMemoryStorage::new());
+        let mut ops = Operations::new();
+        let mut task = replica.create_task(Uuid::new_v4(), &mut ops).await.unwrap();
+        task.set_status(Status::Pending, &mut ops).unwrap();
+        assert_eq!(task.lapse(&mut ops).unwrap(), None);
+        assert_eq!(task.get_status(), Status::Deleted);
+        assert!(task.data.has("end"));
+    }
+
+    // "iterative" is an unknown status when the iterative-tasks feature is off.
+    #[rstest::rstest]
+    #[case::completed("completed")]
+    #[case::deleted("deleted")]
+    #[case::recurring("recurring")]
+    #[case::unknown("other")]
+    #[cfg_attr(not(feature = "iterative-tasks"), case::iterative("iterative"))]
+    #[tokio::test]
+    async fn test_lapse_other_status_errors(#[case] status: &str) {
+        let mut replica = Replica::new(InMemoryStorage::new());
+        let mut ops = Operations::new();
+        let mut task = replica.create_task(Uuid::new_v4(), &mut ops).await.unwrap();
+        task.set_value("status", Some(status.into()), &mut ops)
+            .unwrap();
+        let before = task.data.clone();
+        let len = ops.len();
+        assert!(matches!(task.lapse(&mut ops), Err(Error::Usage(_))));
+        assert_eq!(task.data, before);
+        assert_eq!(ops.len(), len);
     }
 
     #[tokio::test]
@@ -2062,33 +2202,6 @@ mod test_setup_iterative_task {
             .unwrap();
         task.set_status(Status::Iterative, &mut ops).unwrap();
         (replica, task, ops, uuid)
-    }
-
-    #[tokio::test]
-    async fn test_complete_without_dates_errors() {
-        // A task that has lost all of due, scheduled and wait has nothing to
-        // schedule from, so completion reports that rather than inventing a date.
-        mock_time::set(time_start());
-        let (_replica, mut task, mut ops, uuid) = setup_iterative_task("daily", "fixed").await;
-        task.set_due(None, &mut ops).unwrap();
-        let result = task.set_status(Status::Completed, &mut ops);
-        mock_time::reset();
-        assert!(matches!(result, Err(Error::Iterative(_))));
-        assert_eq!(task.get_status(), Status::Iterative);
-        assert!(ops.iter().all(
-            |op| !matches!(op, crate::Operation::Create { uuid: u } if *u == successor_of(uuid))
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_complete_without_iter_type_errors() {
-        mock_time::set(time_start());
-        let (_replica, mut task, mut ops, _uuid) = setup_iterative_task("daily", "fixed").await;
-        task.set_value("iter_type", None, &mut ops).unwrap();
-        let result = task.set_status(Status::Completed, &mut ops);
-        mock_time::reset();
-        assert!(matches!(result, Err(Error::Iterative(_))));
-        assert_eq!(task.get_status(), Status::Iterative);
     }
 
     #[tokio::test]
@@ -2694,5 +2807,267 @@ mod test_setup_iterative_task {
             Some(time_start() + chrono::Duration::weeks(1)),
             "scheduled anchors the schedule and advances one week"
         );
+    }
+
+    #[tokio::test]
+    async fn test_lapse_fixed_advances_one_occurrence() {
+        mock_time::set(time_start());
+        let (mut replica, mut task, mut ops, uuid) = setup_iterative_task("weekly", "fixed").await;
+        let until = time_start() + chrono::Duration::hours(1);
+        task.set_timestamp("until", Some(until), &mut ops).unwrap();
+        mock_time::set(time_twenty_four_days_later());
+        let successor = task.lapse(&mut ops).unwrap();
+        replica.commit_operations(ops).await.unwrap();
+        mock_time::reset();
+        assert_eq!(successor, Some(successor_of(uuid)));
+
+        let lapsed = replica.get_task(uuid).await.unwrap().unwrap();
+        assert_eq!(lapsed.get_status(), Status::Deleted);
+        assert_eq!(
+            lapsed.get_timestamp("end"),
+            Some(time_twenty_four_days_later()),
+            "end is the processing time, not until"
+        );
+        assert_eq!(lapsed.get_value("iter"), None);
+        assert_eq!(lapsed.get_value("iter_type"), None);
+        assert_eq!(lapsed.get_value("iter_count"), Some("1"));
+
+        // Fixed advances exactly one occurrence (Jan 8), even though it is still
+        // in the past.
+        let succ = replica.get_task(successor_of(uuid)).await.unwrap().unwrap();
+        assert_eq!(succ.get_status(), Status::Iterative);
+        assert_eq!(succ.get_value("iter_count"), Some("2"));
+        let week = chrono::Duration::weeks(1);
+        assert_eq!(succ.get_due(), Some(time_start() + week));
+        assert_eq!(succ.get_timestamp("until"), Some(until + week));
+    }
+
+    /// The operations of a close, without their wall-clock timestamps.
+    fn ops_without_timestamps(ops: &Operations) -> Vec<(Uuid, String, Option<String>)> {
+        ops.iter()
+            .filter_map(|op| match op {
+                crate::Operation::Create { uuid } => Some((*uuid, "<create>".into(), None)),
+                crate::Operation::Update {
+                    uuid,
+                    property,
+                    value,
+                    ..
+                } => Some((*uuid, property.clone(), value.clone())),
+                crate::Operation::Delete { uuid, .. } => Some((*uuid, "<delete>".into(), None)),
+                crate::Operation::UndoPoint => None,
+            })
+            .collect()
+    }
+
+    #[rstest::rstest]
+    #[case::fixed("weekly", "fixed")]
+    #[case::fixed_plus("weekly", "fixed+")]
+    #[case::chained("weekly", "chained")]
+    #[case::count_exhausted("FREQ=DAILY;COUNT=1", "fixed")]
+    #[tokio::test]
+    async fn test_lapse_matches_completion(#[case] iter: &str, #[case] iter_type: &str) {
+        mock_time::set(time_start());
+        let (_replica, mut task, _ops, uuid) = setup_iterative_task(iter, iter_type).await;
+        task.set_timestamp(
+            "until",
+            Some(time_start() + chrono::Duration::hours(1)),
+            &mut Operations::new(),
+        )
+        .unwrap();
+        let mut twin = task.clone();
+
+        mock_time::set(time_twenty_four_days_later());
+        let mut lapse_ops = Operations::new();
+        let successor = task.lapse(&mut lapse_ops).unwrap();
+        let mut done_ops = Operations::new();
+        twin.set_status(Status::Completed, &mut done_ops).unwrap();
+        mock_time::reset();
+
+        // Everything but the closed task's status is the same as completion.
+        let status_of_closed = (uuid, "status".to_string());
+        let mut lapsed = ops_without_timestamps(&lapse_ops);
+        let mut completed = ops_without_timestamps(&done_ops);
+        for (ops, status) in [(&mut lapsed, "deleted"), (&mut completed, "completed")] {
+            let i = ops
+                .iter()
+                .position(|(u, p, _)| (*u, p.clone()) == status_of_closed)
+                .unwrap();
+            assert_eq!(ops.remove(i).2.as_deref(), Some(status));
+        }
+        assert_eq!(lapsed, completed);
+
+        let created = lapsed.iter().any(|(_, p, _)| p == "<create>");
+        assert_eq!(successor, created.then(|| successor_of(uuid)));
+    }
+
+    // Both rules end before the next occurrence, so the series is exhausted
+    // rather than invalid. Chained anchors the rule at now, after its UNTIL.
+    // Fixed ends at noon on the first day, before a second daily occurrence.
+    #[rstest::rstest]
+    #[case::chained("FREQ=DAILY;UNTIL=20260110T000000Z", "chained")]
+    #[case::fixed("FREQ=DAILY;UNTIL=20260101T120000Z", "fixed")]
+    #[tokio::test]
+    async fn test_lapse_after_rule_until_has_no_successor(
+        #[case] iter: &str,
+        #[case] iter_type: &str,
+    ) {
+        mock_tz::set(rrule::Tz::UTC);
+        mock_time::set(time_start());
+        let (mut replica, mut task, mut ops, uuid) = setup_iterative_task(iter, iter_type).await;
+        mock_time::set(time_twenty_four_days_later());
+        let successor = task.lapse(&mut ops).unwrap();
+        replica.commit_operations(ops).await.unwrap();
+        mock_time::reset();
+        mock_tz::reset();
+        assert_eq!(successor, None);
+        let lapsed = replica.get_task(uuid).await.unwrap().unwrap();
+        assert_eq!(lapsed.get_status(), Status::Deleted);
+        assert!(replica
+            .get_task(successor_of(uuid))
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_close_without_iter_acts_as_pending(
+        #[values(None, Some(" "))] iter: Option<&str>,
+        #[values(Status::Completed, Status::Deleted)] closed: Status,
+        #[values(false, true)] has_end: bool,
+    ) {
+        mock_time::set(time_start());
+        let (mut replica, mut task, mut ops, uuid) = setup_iterative_task("daily", "fixed").await;
+        task.data.update("iter", iter.map(String::from), &mut ops);
+        if has_end {
+            task.set_timestamp("end", Some(time_start()), &mut ops)
+                .unwrap();
+        }
+        mock_time::set(time_twenty_four_days_later());
+        if closed == Status::Completed {
+            task.set_status(Status::Completed, &mut ops).unwrap();
+        } else {
+            assert_eq!(task.lapse(&mut ops).unwrap(), None);
+        }
+        replica.commit_operations(ops).await.unwrap();
+        mock_time::reset();
+
+        let all = replica.all_tasks().await.unwrap();
+        assert_eq!(all.len(), 1, "no successor");
+        let task = &all[&uuid];
+        assert_eq!(task.get_status(), closed);
+        // An existing `end` is kept, as when closing a pending task.
+        let end = if has_end {
+            time_start()
+        } else {
+            time_twenty_four_days_later()
+        };
+        assert_eq!(task.get_timestamp("end"), Some(end));
+        assert_eq!(task.get_value("iter_type"), Some("fixed"));
+    }
+
+    #[rstest::rstest]
+    #[case::no_iter_type("iter_type", None)]
+    #[case::bad_iter_type("iter_type", Some("sideways"))]
+    #[case::bad_iter("iter", Some("FREQ=SOMETIMES"))]
+    #[case::no_anchor("due", None)]
+    #[case::bad_iter_count("iter_count", Some("x"))]
+    #[case::floating_until_in_utc("iter", Some("FREQ=DAILY;UNTIL=20270306"))]
+    #[tokio::test]
+    async fn test_close_unschedulable_errors(#[case] prop: &str, #[case] value: Option<&str>) {
+        // A task that still has an iter but cannot be scheduled is left for the
+        // user to repair, exactly as completion leaves it. The floating UNTIL case
+        // runs in UTC, as on wasm32, where a date-only UNTIL does not validate.
+        mock_tz::set(rrule::Tz::UTC);
+        mock_time::set(time_start());
+        let (_replica, mut task, mut ops, _uuid) = setup_iterative_task("daily", "fixed").await;
+        task.data.update(prop, value.map(String::from), &mut ops);
+        mock_time::set(time_twenty_four_days_later());
+        let before = task.data.clone();
+        let len = ops.len();
+        let completed = task.set_status(Status::Completed, &mut ops);
+        let lapsed = task.lapse(&mut ops);
+        mock_time::reset();
+        mock_tz::reset();
+        assert!(
+            matches!(completed, Err(Error::Iterative(_))),
+            "{completed:?}"
+        );
+        assert!(matches!(lapsed, Err(Error::Iterative(_))), "{lapsed:?}");
+        assert_eq!(task.data, before);
+        assert_eq!(ops.len(), len);
+    }
+
+    #[tokio::test]
+    async fn test_delete_iterative_ends_series() {
+        // Deleting is not lapsing: it creates no successor.
+        let (mut replica, mut task, mut ops, uuid) = setup_iterative_task("daily", "fixed").await;
+        task.set_status(Status::Deleted, &mut ops).unwrap();
+        replica.commit_operations(ops).await.unwrap();
+        assert!(replica
+            .get_task(successor_of(uuid))
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn test_chained_until_before_due_is_clamped() {
+        // `until` two days before `due`. Without a clamp every chained successor
+        // would be created already past its `until`.
+        mock_tz::set(rrule::Tz::UTC);
+        mock_time::set(time_start());
+        let (mut replica, mut task, mut ops, uuid) = setup_iterative_task("daily", "chained").await;
+        task.set_timestamp(
+            "until",
+            Some(time_start() - chrono::Duration::days(2)),
+            &mut ops,
+        )
+        .unwrap();
+        mock_time::set(time_twenty_four_days_later());
+        task.lapse(&mut ops).unwrap();
+        replica.commit_operations(ops).await.unwrap();
+
+        let succ_uuid = successor_of(uuid);
+        let mut succ = replica.get_task(succ_uuid).await.unwrap().unwrap();
+        let due = succ.get_due().unwrap();
+        assert_eq!(
+            due,
+            time_twenty_four_days_later() + chrono::Duration::days(1)
+        );
+        assert_eq!(succ.get_timestamp("until"), Some(due));
+        assert!(succ.get_timestamp("until").unwrap() > utc_now());
+
+        // Lapsing the successor once it is past its `until` still moves forward.
+        let later = due + chrono::Duration::hours(1);
+        mock_time::set(later);
+        let mut ops = Operations::new();
+        succ.lapse(&mut ops).unwrap();
+        replica.commit_operations(ops).await.unwrap();
+        mock_time::reset();
+        mock_tz::reset();
+        let succ2 = replica
+            .get_task(successor_of(succ_uuid))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(succ2.get_timestamp("until").unwrap() > later);
+    }
+
+    #[tokio::test]
+    async fn test_completion_clamps_until_before_due() {
+        mock_time::set(time_start());
+        let (mut replica, mut task, mut ops, uuid) = setup_iterative_task("weekly", "fixed").await;
+        task.set_timestamp(
+            "until",
+            Some(time_start() - chrono::Duration::days(2)),
+            &mut ops,
+        )
+        .unwrap();
+        task.set_status(Status::Completed, &mut ops).unwrap();
+        replica.commit_operations(ops).await.unwrap();
+        mock_time::reset();
+        let succ = replica.get_task(successor_of(uuid)).await.unwrap().unwrap();
+        assert_eq!(succ.get_timestamp("until"), succ.get_due());
     }
 }
